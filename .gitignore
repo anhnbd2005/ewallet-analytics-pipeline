@@ -1,0 +1,26 @@
+# Local environment
+.env
+
+# Python
+__pycache__/
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+env/
+
+# Runtime and logs
+logs/
+*.log
+
+# Build and submission files
+*.zip
+
+# IDE
+.vscode/
+.idea/
+
+# Operating system
+.DS_Store
+Thumbs.db

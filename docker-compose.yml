@@ -1,0 +1,256 @@
+services:
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:24.8
+    container_name: ewallet_clickhouse
+    ports:
+      - "${CLICKHOUSE_HTTP_PORT}:8123"
+      - "${CLICKHOUSE_NATIVE_PORT}:9000"
+    environment:
+      CLICKHOUSE_DB: ${CLICKHOUSE_DB}
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD}
+    volumes:
+      - clickhouse_data:/var/lib/clickhouse
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "clickhouse-client --user ${CLICKHOUSE_USER} --password ${CLICKHOUSE_PASSWORD} --query 'SELECT 1'"
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+    restart: unless-stopped
+
+
+  kafka:
+    image: apache/kafka:latest
+    container_name: ewallet_kafka
+    ports:
+      - "9092:9092"
+    environment:
+      # Thiết lập Node ID và vai trò của Kafka (vừa là broker vừa là controller)
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: 'broker,controller'
+      
+      # Cấu hình listener và network để giao tiếp nội bộ Docker và với máy Host (localhost)
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: 'CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT'
+      KAFKA_ADVERTISED_LISTENERS: 'PLAINTEXT://ewallet_kafka:29092,PLAINTEXT_HOST://localhost:9092'
+      KAFKA_LISTENERS: 'PLAINTEXT://0.0.0.0:29092,CONTROLLER://0.0.0.0:29093,PLAINTEXT_HOST://0.0.0.0:9092'
+      KAFKA_INTER_BROKER_LISTENER_NAME: 'PLAINTEXT'
+      
+      # Cấu hình KRaft Controller (Cơ chế bầu chọn quản lý cluster)
+      KAFKA_CONTROLLER_LISTENER_NAMES: 'CONTROLLER'
+      KAFKA_CONTROLLER_QUORUM_VOTERS: '1@ewallet_kafka:29093'
+      CLUSTER_ID: 'MkU3OEVBNTcwNTJENDM2Qk'
+      
+      # Cấu hình log và topic (Thiết lập bằng 1 vì chỉ chạy 1 node trên local)
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list >/dev/null 2>&1"
+        ]
+      interval: 5s
+      timeout: 10s
+      retries: 20
+      start_period: 20s
+
+  kafka-init:
+    image: apache/kafka:latest
+    container_name: ewallet_kafka_init
+    depends_on:
+      kafka:
+        condition: service_healthy
+    environment:
+      KAFKA_TOPIC: ${KAFKA_TOPIC}
+      KAFKA_TOPIC_PARTITIONS: ${KAFKA_TOPIC_PARTITIONS:-3}
+      KAFKA_TOPIC_REPLICATION_FACTOR: ${KAFKA_TOPIC_REPLICATION_FACTOR:-1}
+    command: >
+      bash -lc "/opt/kafka/bin/kafka-topics.sh
+      --bootstrap-server ewallet_kafka:29092
+      --create
+      --if-not-exists
+      --topic ${KAFKA_TOPIC}
+      --partitions ${KAFKA_TOPIC_PARTITIONS:-3}
+      --replication-factor ${KAFKA_TOPIC_REPLICATION_FACTOR:-1}"
+    restart: "no"
+
+  spark:
+    image: apache/spark:3.5.1
+    container_name: ewallet_spark
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+      clickhouse:
+        condition: service_healthy
+    working_dir: /app
+    volumes:
+      - ./:/app
+      - spark_checkpoints:/tmp/checkpoints
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS_DOCKER}
+      KAFKA_TOPIC: ${KAFKA_TOPIC}
+      CLICKHOUSE_HTTP_URL: http://clickhouse:8123/?user=${CLICKHOUSE_USER}&password=${CLICKHOUSE_PASSWORD}&database=${CLICKHOUSE_DB}
+      PYTHONIOENCODING: utf-8
+    command: >
+      bash -lc "mkdir -p /tmp/.ivy2/cache /tmp/.ivy2/jars /tmp/checkpoints/fact_wallet_transaction &&
+      /opt/spark/bin/spark-submit
+      --conf spark.jars.ivy=/tmp/.ivy2
+      --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.1
+      src/streaming/spark_streaming.py"
+    restart: on-failure
+
+  producer:
+    image: python:3.11-slim
+    container_name: ewallet_producer
+    profiles: ["manual"]
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+    working_dir: /app
+    volumes:
+      - ./:/app
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS_DOCKER}
+      KAFKA_TOPIC: ${KAFKA_TOPIC}
+      START_DATE: ${START_DATE}
+      END_DATE: ${END_DATE}
+      SEND_INTERVAL_SECONDS: ${SEND_INTERVAL_SECONDS}
+      MIN_MESSAGES_PER_RUN: ${MIN_MESSAGES_PER_RUN}
+      MAX_MESSAGES_PER_RUN: ${MAX_MESSAGES_PER_RUN}
+      INVALID_RECORD_RATE: ${INVALID_RECORD_RATE}
+      PYTHONUNBUFFERED: 1
+      PYTHONIOENCODING: utf-8
+    command: >
+      bash -lc "pip install --no-cache-dir kafka-python &&
+      python -u src/producers/producer.py"
+    restart: "no"
+
+  metabase:
+    image: metabase/metabase:latest
+    container_name: ewallet_metabase
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+    ports:
+      - "${METABASE_PORT}:3000"
+    volumes:
+      - metabase_data:/metabase-data
+    environment:
+      MB_DB_FILE: /metabase-data/metabase.db
+    restart: unless-stopped
+
+  airflow-postgres:
+    image: postgres:15
+    container_name: ewallet_airflow_postgres
+    environment:
+      POSTGRES_USER: ${AIRFLOW_DB_USER}
+      POSTGRES_PASSWORD: ${AIRFLOW_DB_PASSWORD}
+      POSTGRES_DB: ${AIRFLOW_DB_NAME}
+    volumes:
+      - airflow_postgres_data:/var/lib/postgresql/data
+    restart: unless-stopped
+
+  airflow-init:
+    image: apache/airflow:2.9.3-python3.11
+    container_name: ewallet_airflow_init
+    depends_on:
+      airflow-postgres:
+        condition: service_started
+      kafka-init:
+        condition: service_completed_successfully
+    working_dir: /opt/airflow
+    volumes:
+      - ./dags:/opt/airflow/dags
+      - ./src:/opt/airflow/src
+      - ./logs/airflow:/opt/airflow/logs
+    environment:
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${AIRFLOW_DB_USER}:${AIRFLOW_DB_PASSWORD}@airflow-postgres:5432/${AIRFLOW_DB_NAME}
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__CORE__DEFAULT_TIMEZONE: Asia/Ho_Chi_Minh
+      AIRFLOW__WEBSERVER__DEFAULT_UI_TIMEZONE: Asia/Ho_Chi_Minh
+      AIRFLOW__WEBSERVER__SECRET_KEY: ewallet_airflow_secret_key
+    command: >
+      bash -lc "airflow db migrate &&
+      airflow users create
+      --username ${AIRFLOW_ADMIN_USERNAME}
+      --password ${AIRFLOW_ADMIN_PASSWORD}
+      --firstname Admin
+      --lastname User
+      --role Admin
+      --email admin@example.com || true"
+    restart: "no"
+
+  airflow-webserver:
+    image: apache/airflow:2.9.3-python3.11
+    container_name: ewallet_airflow_webserver
+    depends_on:
+      airflow-postgres:
+        condition: service_started
+      airflow-init:
+        condition: service_completed_successfully
+    working_dir: /opt/airflow
+    ports:
+      - "${AIRFLOW_PORT}:8080"
+    volumes:
+      - ./dags:/opt/airflow/dags
+      - ./src:/opt/airflow/src
+      - ./logs/airflow:/opt/airflow/logs
+    environment:
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${AIRFLOW_DB_USER}:${AIRFLOW_DB_PASSWORD}@airflow-postgres:5432/${AIRFLOW_DB_NAME}
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__CORE__DEFAULT_TIMEZONE: Asia/Ho_Chi_Minh
+      AIRFLOW__WEBSERVER__DEFAULT_UI_TIMEZONE: Asia/Ho_Chi_Minh
+      AIRFLOW__WEBSERVER__SECRET_KEY: ewallet_airflow_secret_key
+    command: webserver
+    restart: unless-stopped
+
+  airflow-scheduler:
+    image: apache/airflow:2.9.3-python3.11
+    container_name: ewallet_airflow_scheduler
+    depends_on:
+      airflow-postgres:
+        condition: service_started
+      airflow-init:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+    working_dir: /opt/airflow
+    volumes:
+      - ./dags:/opt/airflow/dags
+      - ./src:/opt/airflow/src
+      - ./logs/airflow:/opt/airflow/logs
+    environment:
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${AIRFLOW_DB_USER}:${AIRFLOW_DB_PASSWORD}@airflow-postgres:5432/${AIRFLOW_DB_NAME}
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__CORE__DEFAULT_TIMEZONE: Asia/Ho_Chi_Minh
+      AIRFLOW__WEBSERVER__DEFAULT_UI_TIMEZONE: Asia/Ho_Chi_Minh
+      AIRFLOW__WEBSERVER__SECRET_KEY: ewallet_airflow_secret_key
+      KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS_DOCKER}
+      KAFKA_TOPIC: ${KAFKA_TOPIC}
+      MIN_MESSAGES_PER_RUN: ${MIN_MESSAGES_PER_RUN}
+      MAX_MESSAGES_PER_RUN: ${MAX_MESSAGES_PER_RUN}
+      SEND_INTERVAL_SECONDS: ${SEND_INTERVAL_SECONDS}
+      INVALID_RECORD_RATE: ${INVALID_RECORD_RATE}
+      PYTHONUNBUFFERED: 1
+    command: >
+      bash -lc "pip install --no-cache-dir kafka-python &&
+      airflow scheduler"
+    restart: unless-stopped
+
+volumes:
+  # Volume lưu trữ dữ liệu cho ClickHouse
+  clickhouse_data:
+  metabase_data:
+  airflow_postgres_data:
+  spark_checkpoints:
